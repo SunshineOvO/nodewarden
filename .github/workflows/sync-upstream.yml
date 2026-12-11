@@ -1,0 +1,73 @@
+name: Upstream Sync
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  schedule:
+    - cron: "0 0 * * *" # 每天 00:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-sync-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sync_latest_from_upstream:
+    name: Sync latest commits from upstream repo
+    runs-on: ubuntu-latest
+    # 只在 fork 仓库运行，避免在上游仓库误跑
+    if: ${{ github.event.repository.fork }}
+
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # 关键：不要让 checkout 把 GITHUB_TOKEN 写进 git 配置。
+          # 它写入的 http.https://github.com/.extraheader 优先级高于
+          # 后面 action 用 remote set-url 塞进去的 token，会导致推送
+          # 仍用 GITHUB_TOKEN，一旦上游改到 .github/workflows/* 就被拒绝。
+          persist-credentials: false
+
+      - name: Check sync token
+        env:
+          SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+        run: |
+          if [[ -z "${SYNC_TOKEN}" ]]; then
+            echo "::warning title=UPSTREAM_SYNC_TOKEN 未配置::当前使用 GITHUB_TOKEN 同步。若上游改动了 .github/workflows/ 下的文件，GitHub 会拒绝推送。请配置 UPSTREAM_SYNC_TOKEN（细粒度 PAT：Contents 读写 + Workflows 读写）。"
+          else
+            echo "UPSTREAM_SYNC_TOKEN 已配置，同步将使用该 PAT 推送。"
+          fi
+
+      - name: Clear persisted git credentials
+        run: |
+          git config --local --unset-all "http.https://github.com/.extraheader" || true
+          git config --local --unset-all "http.https://github.com/.extraheader.usehttppath" || true
+          echo "已清除本地 git 凭证头。"
+
+      - name: Sync upstream changes
+        id: sync
+        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
+        with:
+          upstream_sync_repo: shuaiplus/nodewarden
+          upstream_sync_branch: main
+          target_sync_branch: main
+          target_repo_token: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          test_mode: false
+
+      - name: Sync failure guidance
+        if: failure() && steps.sync.outcome == 'failure'
+        run: |
+          {
+            echo "## ⚠️ 上游同步未完成 / Upstream synchronization did not complete"
+            echo
+            echo "常见原因："
+            echo "1. \`UPSTREAM_SYNC_TOKEN\` 未配置或已过期，且本次上游改动了 workflow 文件；"
+            echo "2. 上游与本地存在冲突，需要手动解决。"
+            echo
+            echo "Common causes: missing/expired \`UPSTREAM_SYNC_TOKEN\` when upstream touches workflow files, or merge conflicts requiring manual resolution."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
